@@ -20,7 +20,7 @@ Push-Location $PSScriptRoot
 try {
     New-Item -ItemType Directory -Path "$stage/test", "$stage/classes", "$stage/dex", 'build' -Force | Out-Null
     $sources = @(Get-ChildItem 'app/src' -Recurse -Filter '*.java' | ForEach-Object FullName)
-    Invoke-BuildTool javac @('-encoding', 'UTF-8', '-d', "$stage/test", 'app/src/jp/btpa/VoiceFilter.java', 'tests/VoiceFilterTest.java')
+    Invoke-BuildTool javac @('-encoding', 'UTF-8', '-d', "$stage/test", 'app/src/jp/btpa/VoiceFilter.java', 'app/src/jp/btpa/VoiceGate.java', 'tests/VoiceFilterTest.java')
     Invoke-BuildTool java @('-cp', "$stage/test", 'jp.btpa.VoiceFilterTest')
     Invoke-BuildTool javac (@('-encoding', 'UTF-8', '--release', '11', '-classpath', $platform, '-d', "$stage/classes") + $sources)
     Invoke-BuildTool jar @('--create', '--file', "$stage/classes.jar", '-C', "$stage/classes", '.')

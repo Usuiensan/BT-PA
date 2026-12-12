@@ -13,9 +13,11 @@ import android.os.Process;
 import android.os.SystemClock;
 import android.util.Log;
 
+import java.util.function.Consumer;
+
 final class PttAudio {
     private static final int RATE = 48000;
-    private static final int BLOCK = RATE / 100;
+    private static final int BLOCK = RATE / 200;
     private static final int PCM = AudioFormat.ENCODING_PCM_16BIT;
     private static final AudioAttributes MEDIA = new AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -48,7 +50,7 @@ final class PttAudio {
                 || type == AudioDeviceInfo.TYPE_BLE_HEADSET;
     }
 
-    String run(AudioManager audio, Runnable transmitting) {
+    String run(AudioManager audio, boolean voiceActivated, Consumer<Boolean> onTransmissionChanged) {
         if (cancelled) return null;
         AudioTrack player = null;
         AudioRecord microphone = null;
@@ -70,9 +72,12 @@ final class PttAudio {
 
             player = new AudioTrack.Builder().setAudioAttributes(MEDIA)
                     .setAudioFormat(format(AudioFormat.CHANNEL_OUT_MONO))
-                    .setBufferSizeInBytes(Math.max(playbackBytes, BLOCK * 4))
+                    .setBufferSizeInBytes(Math.max(playbackBytes, BLOCK * 16))
+                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                     .setTransferMode(AudioTrack.MODE_STREAM).build();
             if (!player.setPreferredDevice(speaker)) return "Bluetooth 出力を選べません";
+            player.setBufferSizeInFrames(BLOCK * 4);
+            if (Build.VERSION.SDK_INT >= 31) player.setStartThresholdInFrames(BLOCK * 2);
 
             microphone = new AudioRecord.Builder().setAudioSource(MediaRecorder.AudioSource.MIC)
                     .setAudioFormat(format(AudioFormat.CHANNEL_IN_MONO))
@@ -80,6 +85,7 @@ final class PttAudio {
             if (!microphone.setPreferredDevice(builtInMic)) return "本体マイクを選べません";
             suppressor = enableNoiseSuppressor(microphone.getAudioSessionId());
             VoiceFilter filter = new VoiceFilter(RATE, suppressor == null);
+            VoiceGate gate = voiceActivated ? new VoiceGate(RATE) : null;
             short[] samples = new short[BLOCK];
 
             if (cancelled) return null;
@@ -90,34 +96,53 @@ final class PttAudio {
                 if (player.write(samples, 0, samples.length, AudioTrack.WRITE_NON_BLOCKING) < 0) {
                     return "Bluetooth で再生できません";
                 }
-                SystemClock.sleep(10);
+                SystemClock.sleep(5);
             }
             if (cancelled) return null;
+            int bufferFrames = player.setBufferSizeInFrames(BLOCK * 4);
+            if (Build.VERSION.SDK_INT >= 31) player.setStartThresholdInFrames(BLOCK * 2);
             microphone.startRecording();
-            boolean announced = false;
+            Boolean announced = null;
+            int recorded = 0;
+            int underruns = player.getUnderrunCount();
+            long nextBufferCheck = SystemClock.elapsedRealtime() + 1000;
             while (!cancelled) {
-                int count = microphone.read(samples, 0, samples.length, AudioRecord.READ_NON_BLOCKING);
+                int count = microphone.read(samples, recorded, BLOCK - recorded, AudioRecord.READ_NON_BLOCKING);
                 if (cancelled) break;
                 if (count < 0) return "マイクから音声を取得できません";
                 if (count == 0) {
-                    SystemClock.sleep(5);
+                    SystemClock.sleep(2);
                     continue;
                 }
+                recorded += count;
+                if (recorded < BLOCK) continue;
+                recorded = 0;
                 AudioDeviceInfo input = microphone.getRoutedDevice();
                 if (input == null || input.getType() != AudioDeviceInfo.TYPE_BUILTIN_MIC) {
                     return "本体マイクに接続できません";
                 }
-                filter.apply(samples, count);
-                for (int offset = 0; offset < count && !cancelled;) {
+                filter.apply(samples, BLOCK);
+                boolean transmitting = gate == null || gate.apply(samples);
+                for (int offset = 0; offset < BLOCK && !cancelled;) {
                     if (!isSpeakerRouted(player)) return "Bluetooth の出力先が変わりました";
-                    int written = player.write(samples, offset, count - offset, AudioTrack.WRITE_NON_BLOCKING);
+                    int written = player.write(samples, offset, BLOCK - offset, AudioTrack.WRITE_NON_BLOCKING);
                     if (written < 0) return "Bluetooth で再生できません";
                     offset += written;
-                    if (written == 0) SystemClock.sleep(5);
-                    else if (!announced) {
-                        transmitting.run();
-                        announced = true;
+                    if (written == 0) SystemClock.sleep(2);
+                }
+                if (!cancelled && (announced == null || announced != transmitting)) {
+                    onTransmissionChanged.accept(transmitting);
+                    announced = transmitting;
+                }
+                long now = SystemClock.elapsedRealtime();
+                if (now >= nextBufferCheck) {
+                    int currentUnderruns = player.getUnderrunCount();
+                    if (currentUnderruns - underruns >= 2 && bufferFrames > 0
+                            && bufferFrames < player.getBufferCapacityInFrames()) {
+                        bufferFrames = player.setBufferSizeInFrames(bufferFrames + BLOCK * 2);
                     }
+                    underruns = currentUnderruns;
+                    nextBufferCheck = now + 1000;
                 }
             }
             return null;

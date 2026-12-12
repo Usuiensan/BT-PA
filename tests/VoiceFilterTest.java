@@ -1,5 +1,7 @@
 package jp.btpa;
 
+import java.util.Arrays;
+
 public final class VoiceFilterTest {
     private static final int RATE = 48000;
 
@@ -13,7 +15,26 @@ public final class VoiceFilterTest {
         double unprocessedQuiet = outputRms(900, 150, false);
         require(quiet < unprocessedQuiet * 0.35, "Fallback should attenuate quiet background noise");
         require(outputRms(900, 6000, true) > voice * 0.95, "Fallback should preserve clear speech");
+        checkVoiceGate();
         System.out.println("VoiceFilterTest passed");
+    }
+
+    private static void checkVoiceGate() {
+        VoiceGate gate = new VoiceGate(RATE);
+        short[] block = new short[RATE / 200];
+        require(!gate.apply(fill(block, 800)) && block[0] == 0, "Quiet input should be muted in standby");
+        require(gate.apply(fill(block, 1600)) && block[0] == 1600, "The first loud block should play immediately");
+        require(gate.apply(fill(block, 800)) && block[0] == 800, "The open gate should use a lower threshold");
+        for (int i = 0; i < 49; i++) {
+            require(gate.apply(fill(block, 200)) && block[0] == 200, "Short gaps should stay audible");
+        }
+        require(!gate.apply(fill(block, 200)) && block[0] == 0, "The gate should mute after 250 ms of quiet");
+        require(gate.apply(fill(block, 1600)) && block[0] == 1600, "The next loud block should reopen the gate");
+    }
+
+    private static short[] fill(short[] block, int value) {
+        Arrays.fill(block, (short) value);
+        return block;
     }
 
     private static double outputRms(int frequency, int amplitude, boolean fallback) {
