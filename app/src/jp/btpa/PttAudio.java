@@ -14,6 +14,7 @@ import android.os.SystemClock;
 import android.util.Log;
 
 import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 
 final class PttAudio {
     private static final int RATE = 48000;
@@ -26,6 +27,7 @@ final class PttAudio {
 
     final AudioDeviceInfo speaker;
     volatile boolean cancelled;
+    volatile int voiceThreshold;
 
     PttAudio(AudioDeviceInfo speaker) {
         this.speaker = speaker;
@@ -50,7 +52,7 @@ final class PttAudio {
                 || type == AudioDeviceInfo.TYPE_BLE_HEADSET;
     }
 
-    String run(AudioManager audio, boolean voiceActivated, Consumer<Boolean> onTransmissionChanged) {
+    String run(AudioManager audio, Consumer<Boolean> onTransmissionChanged, IntConsumer onInputLevel) {
         if (cancelled) return null;
         AudioTrack player = null;
         AudioRecord microphone = null;
@@ -84,8 +86,9 @@ final class PttAudio {
                     .setBufferSizeInBytes(Math.max(captureBytes, BLOCK * 4)).build();
             if (!microphone.setPreferredDevice(builtInMic)) return "本体マイクを選べません";
             suppressor = enableNoiseSuppressor(microphone.getAudioSessionId());
-            VoiceFilter filter = new VoiceFilter(RATE, suppressor == null);
-            VoiceGate gate = voiceActivated ? new VoiceGate(RATE) : null;
+            VoiceGate gate = voiceThreshold > 0 ? new VoiceGate(RATE) : null;
+            // VOX already suppresses quiet input; extra attenuation would reduce its detection level.
+            VoiceFilter filter = new VoiceFilter(RATE, suppressor == null && gate == null);
             short[] samples = new short[BLOCK];
 
             if (cancelled) return null;
@@ -106,6 +109,8 @@ final class PttAudio {
             int recorded = 0;
             int underruns = player.getUnderrunCount();
             long nextBufferCheck = SystemClock.elapsedRealtime() + 1000;
+            long nextLevelUpdate = 0;
+            int peakLevel = 0;
             while (!cancelled) {
                 int count = microphone.read(samples, recorded, BLOCK - recorded, AudioRecord.READ_NON_BLOCKING);
                 if (cancelled) break;
@@ -122,7 +127,16 @@ final class PttAudio {
                     return "本体マイクに接続できません";
                 }
                 filter.apply(samples, BLOCK);
-                boolean transmitting = gate == null || gate.apply(samples);
+                boolean transmitting = gate == null || gate.apply(samples, voiceThreshold);
+                if (gate != null) {
+                    peakLevel = Math.max(peakLevel, gate.level());
+                    long now = SystemClock.elapsedRealtime();
+                    if (now >= nextLevelUpdate) {
+                        onInputLevel.accept(peakLevel);
+                        peakLevel = 0;
+                        nextLevelUpdate = now + 100;
+                    }
+                }
                 for (int offset = 0; offset < BLOCK && !cancelled;) {
                     if (!isSpeakerRouted(player)) return "Bluetooth の出力先が変わりました";
                     int written = player.write(samples, offset, BLOCK - offset, AudioTrack.WRITE_NON_BLOCKING);

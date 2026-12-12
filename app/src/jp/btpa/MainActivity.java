@@ -2,6 +2,8 @@ package jp.btpa;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
@@ -12,14 +14,18 @@ import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
+import android.widget.SeekBar;
 import android.widget.TextView;
 
 import java.util.concurrent.ExecutorService;
@@ -29,10 +35,12 @@ public final class MainActivity extends Activity {
     private static final int MIC_PERMISSION = 1;
     private static final int INK = 0xFF101519;
     private static final int AMBER = 0xFFFFC668;
+    private static final int CONNECTING = 0xFFA8D3FF;
+    private static final int WAITING = 0xFF9DDCC7;
     private static final int LIVE = 0xFFF48768;
 
     private enum Mode {
-        HOLD("長押し", "押して話す"),
+        HOLD("長押し", "押し続けて話す"),
         TOGGLE("切替", "タップで送信"),
         VOICE("音量検知", "タップで待機");
 
@@ -49,9 +57,14 @@ public final class MainActivity extends Activity {
     private AudioManager audio;
     private TextView status;
     private Button ptt;
+    private GradientDrawable buttonSurface;
+    private LinearLayout voiceControls;
+    private ProgressBar meter;
+    private int sensitivity;
     private PttAudio session;
     private Mode mode = Mode.HOLD;
     private int heldPointer = -1;
+    private int heldKey;
 
     private final AudioDeviceCallback devices = new AudioDeviceCallback() {
         @Override public void onAudioDevicesAdded(AudioDeviceInfo[] added) {
@@ -69,6 +82,7 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle savedState) {
         super.onCreate(savedState);
         if (savedState != null) mode = Mode.valueOf(savedState.getString("mode", Mode.HOLD.name()));
+        sensitivity = getPreferences(MODE_PRIVATE).getInt("sensitivity", VoiceGate.DEFAULT_SENSITIVITY);
         audio = getSystemService(AudioManager.class);
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -121,23 +135,53 @@ public final class MainActivity extends Activity {
         modesLayout.bottomMargin = dp(8);
         screen.addView(modes, modesLayout);
 
+        voiceControls = new LinearLayout(this);
+        voiceControls.setOrientation(LinearLayout.VERTICAL);
+        meter = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        meter.setMax(60);
+        meter.setProgressTintList(ColorStateList.valueOf(WAITING));
+        meter.setContentDescription("マイク入力");
+        addVoiceControl("マイク入力", meter, 12);
+        SeekBar sensitivitySlider = new SeekBar(this);
+        sensitivitySlider.setContentDescription("音量検知の感度。右に動かすと小さい音でも反応します");
+        sensitivitySlider.setMax(VoiceGate.MAX_SENSITIVITY);
+        sensitivitySlider.setProgress(sensitivity);
+        sensitivitySlider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
+                sensitivity = value;
+                if (fromUser) getPreferences(MODE_PRIVATE).edit().putInt("sensitivity", value).apply();
+                if (session != null && mode == Mode.VOICE) session.voiceThreshold = VoiceGate.thresholdFor(value);
+            }
+
+            @Override public void onStartTrackingTouch(SeekBar bar) {}
+            @Override public void onStopTrackingTouch(SeekBar bar) {}
+        });
+        addVoiceControl("感度（低 → 高）", sensitivitySlider, 48);
+        screen.addView(voiceControls);
+
         ptt = new Button(this);
         ptt.setAllCaps(false);
         ptt.setGravity(Gravity.CENTER);
         ptt.setTextSize(38);
         ptt.setTextColor(INK);
         ptt.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        buttonSurface = new GradientDrawable();
+        buttonSurface.setCornerRadius(dp(28));
+        ptt.setBackground(new RippleDrawable(ColorStateList.valueOf(0x44000000), buttonSurface, null));
         ptt.setOnTouchListener((view, event) -> mode == Mode.HOLD && handleTouch(event));
         ptt.setOnKeyListener((view, key, event) -> mode == Mode.HOLD && handleHoldKey(key, event));
         ptt.setOnClickListener(view -> {
             if (!hasMicPermission()) requestMicPermission();
-            else if (mode == Mode.HOLD) status.setText("押し続けている間だけ送信します");
-            else if (session == null) startSending();
-            else finishPress();
+            else if (session != null) finishPress();
+            else {
+                AudioDeviceInfo speaker = PttAudio.findSpeaker(audio);
+                if (speaker == null) openBluetoothSettings();
+                else if (mode == Mode.HOLD) status.setText("押し続けている間だけ送信します");
+                else startSending(speaker);
+            }
         });
         modes.setOnCheckedChangeListener((group, id) -> {
             if (id < 1) return;
-            heldPointer = -1;
             stopSending();
             mode = choices[id - 1];
             showReady();
@@ -159,7 +203,6 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onPause() {
-        heldPointer = -1;
         stopSending();
         audio.unregisterAudioDeviceCallback(devices);
         super.onPause();
@@ -173,7 +216,6 @@ public final class MainActivity extends Activity {
     @Override public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (!hasFocus && session != null) {
-            heldPointer = -1;
             stopSending();
             showReady();
         }
@@ -185,26 +227,31 @@ public final class MainActivity extends Activity {
     }
 
     private boolean handleHoldKey(int key, KeyEvent event) {
-        if (key == KeyEvent.KEYCODE_SPACE || key == KeyEvent.KEYCODE_ENTER || key == KeyEvent.KEYCODE_DPAD_CENTER) {
-            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) startSending();
+        if (key != KeyEvent.KEYCODE_SPACE && key != KeyEvent.KEYCODE_ENTER && key != KeyEvent.KEYCODE_DPAD_CENTER) return false;
+        if (heldKey == key) {
             if (event.getAction() == KeyEvent.ACTION_UP) finishPress();
+            return true;
+        }
+        if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0 && beginHold()) {
+            heldKey = key;
             return true;
         }
         return false;
     }
 
     private boolean handleTouch(MotionEvent event) {
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            if (!beginHold()) return false;
+            heldPointer = event.getPointerId(0);
+            return true;
+        }
+        if (heldPointer == -1) return false;
         switch (event.getActionMasked()) {
-            case MotionEvent.ACTION_DOWN:
-                heldPointer = event.getPointerId(0);
-                startSending();
-                break;
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_POINTER_UP:
                 if (heldPointer != event.getPointerId(event.getActionIndex())) break;
                 // The originating finger was released.
             case MotionEvent.ACTION_CANCEL:
-                heldPointer = -1;
                 finishPress();
                 break;
             default:
@@ -213,34 +260,35 @@ public final class MainActivity extends Activity {
         return true;
     }
 
-    private void startSending() {
-        if (session != null) return;
-        if (!hasMicPermission()) {
-            requestMicPermission();
-            return;
-        }
+    private boolean beginHold() {
+        if (session != null || !hasMicPermission()) return false;
         AudioDeviceInfo speaker = PttAudio.findSpeaker(audio);
-        if (speaker == null) {
-            showReady();
-            return;
-        }
+        if (speaker == null) return false;
+        ptt.setPressed(true);
+        startSending(speaker);
+        return true;
+    }
 
+    private void startSending(AudioDeviceInfo speaker) {
         PttAudio press = new PttAudio(speaker);
         Mode activeMode = mode;
+        if (activeMode == Mode.VOICE) press.voiceThreshold = VoiceGate.thresholdFor(sensitivity);
         session = press;
         status.setText("接続中 · " + speaker.getProductName());
-        setButton(activeMode == Mode.HOLD ? "接続中…" : "接続中…\nタップで停止", AMBER);
+        setButton(activeMode == Mode.HOLD ? "接続中…\nそのまま押す" : "接続中…\nタップで停止", CONNECTING);
         worker.execute(() -> {
-            String error = press.run(audio, activeMode == Mode.VOICE, transmitting -> runOnUiThread(() -> {
+            String error = press.run(audio, transmitting -> runOnUiThread(() -> {
                 if (session != press) return;
                 status.setText("出力 · " + speaker.getProductName());
-                if (!transmitting) setButton("待機中\nタップで停止", AMBER);
+                if (!transmitting) setButton("音量検知中\nタップで停止", WAITING);
                 else if (activeMode == Mode.HOLD) setButton("送信中\n離すと停止", LIVE);
                 else setButton("送信中\nタップで停止", LIVE);
+            }), level -> runOnUiThread(() -> {
+                if (session == press) meter.setProgress(level, true);
             }));
             runOnUiThread(() -> {
                 if (session != press) return;
-                session = null;
+                stopSending();
                 showReady();
                 if (error != null) status.setText(error);
             });
@@ -251,9 +299,14 @@ public final class MainActivity extends Activity {
         if (session == null) return;
         stopSending();
         showReady();
+        status.setText("停止しました");
     }
 
     private void stopSending() {
+        heldPointer = -1;
+        heldKey = KeyEvent.KEYCODE_UNKNOWN;
+        ptt.setPressed(false);
+        meter.setProgress(0);
         if (session == null) return;
         session.cancelled = true;
         session = null;
@@ -267,14 +320,23 @@ public final class MainActivity extends Activity {
         requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, MIC_PERMISSION);
     }
 
+    private void openBluetoothSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS));
+        } catch (ActivityNotFoundException error) {
+            status.setText("Android の設定から Bluetooth スピーカーを接続してください");
+        }
+    }
+
     private void showReady() {
+        voiceControls.setVisibility(mode == Mode.VOICE ? View.VISIBLE : View.GONE);
         AudioDeviceInfo speaker = PttAudio.findSpeaker(audio);
         if (!hasMicPermission()) {
             status.setText("マイクの使用を許可してください");
             setButton("マイクを許可", AMBER);
         } else if (speaker == null) {
             status.setText("Bluetooth スピーカーを接続してください");
-            setButton(mode.ready, 0xFFBFC8CB);
+            setButton("スピーカーを接続", CONNECTING);
         } else {
             status.setText("出力 · " + speaker.getProductName());
             setButton(mode.ready, AMBER);
@@ -283,10 +345,18 @@ public final class MainActivity extends Activity {
 
     private void setButton(String label, int color) {
         ptt.setText(label);
-        GradientDrawable surface = new GradientDrawable();
-        surface.setColor(color);
-        surface.setCornerRadius(dp(28));
-        ptt.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33000000), surface, null));
+        buttonSurface.setColor(color);
+    }
+
+    private void addVoiceControl(String label, View control, int height) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        TextView name = new TextView(this);
+        name.setText(label);
+        name.setTextColor(0xFFD1D9DD);
+        row.addView(name, new LinearLayout.LayoutParams(dp(112), -2));
+        row.addView(control, new LinearLayout.LayoutParams(0, dp(height), 1));
+        voiceControls.addView(row, new LinearLayout.LayoutParams(-1, -2));
     }
 
     private int dp(int value) {

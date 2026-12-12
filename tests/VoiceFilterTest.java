@@ -22,14 +22,17 @@ public final class VoiceFilterTest {
     private static void checkVoiceGate() {
         VoiceGate gate = new VoiceGate(RATE);
         short[] block = new short[RATE / 200];
-        require(!gate.apply(fill(block, 800)) && block[0] == 0, "Quiet input should be muted in standby");
-        require(gate.apply(fill(block, 1600)) && block[0] == 1600, "The first loud block should play immediately");
-        require(gate.apply(fill(block, 800)) && block[0] == 800, "The open gate should use a lower threshold");
+        int normal = VoiceGate.thresholdFor(VoiceGate.DEFAULT_SENSITIVITY);
+        require(!gate.apply(fill(block, 160), normal) && block[0] == 0, "Quiet input should be muted in standby");
+        require(gate.level() > 0, "Muted input should still be visible on the meter");
+        require(gate.apply(fill(block, 440), normal) && block[0] == 440, "Moderate mic input should open the default gate immediately");
+        require(gate.apply(fill(block, 240), normal) && block[0] == 240, "The open gate should use a lower threshold");
         for (int i = 0; i < 49; i++) {
-            require(gate.apply(fill(block, 200)) && block[0] == 200, "Short gaps should stay audible");
+            require(gate.apply(fill(block, 100), normal) && block[0] == 100, "Short gaps should stay audible");
         }
-        require(!gate.apply(fill(block, 200)) && block[0] == 0, "The gate should mute after 250 ms of quiet");
-        require(gate.apply(fill(block, 1600)) && block[0] == 1600, "The next loud block should reopen the gate");
+        require(!gate.apply(fill(block, 100), normal) && block[0] == 0, "The gate should mute after 250 ms of quiet");
+        int sensitive = VoiceGate.thresholdFor(VoiceGate.MAX_SENSITIVITY);
+        require(gate.apply(fill(block, 160), sensitive) && block[0] == 160, "Higher sensitivity should open for a softer input");
     }
 
     private static short[] fill(short[] block, int value) {
