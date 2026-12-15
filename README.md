@@ -2,7 +2,7 @@
 
 Android 8.0 以上のスマートフォンを、Bluetooth スピーカー用のハンドマイクとして使うアプリです。
 
-APK は [GitHub Releases](https://github.com/Usuiensan/BT-PA/releases/latest) からダウンロードできます。リポジトリにアクセスできる GitHub アカウントでログインし、Assets の `BT-PA.apk` を選びます。
+APK は [GitHub Releases](https://github.com/Usuiensan/BT-PA/releases/latest) の Assets にある `BT-PA.apk` からダウンロードできます。
 
 1. BT-PA を開いて、大きな「マイクを許可」ボタンからマイクの使用を許可します。
 2. スピーカーが未接続なら、大きな「スピーカーを接続」ボタンで Android の Bluetooth 設定を開きます。スピーカーを接続し、「メディアの音声」を有効にしてから BT-PA に戻ります。
